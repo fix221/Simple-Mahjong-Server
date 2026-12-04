@@ -12,7 +12,7 @@ type KongRecord struct {
 }
 
 // ScoreKongFees returns net delta per seat.
-// ming: donor pays 3; an: each other pays 2; jia: others pay 1 total (next seat pays 1)
+// ming: donor pays 3; an: each other pays 2; jia: each of the other seats pays 1.
 func ScoreKongFees(n int, recs []KongRecord) []int {
 	delta := make([]int, n)
 	if n <= 1 {
@@ -37,12 +37,12 @@ func ScoreKongFees(n int, recs []KongRecord) []int {
 				delta[r.Seat] += 2
 			}
 		case "jia":
-			payer := (r.Seat + 1) % n
-			for k := 0; k < n && payer == r.Seat; k++ {
-				payer = (payer + 1) % n
-			}
-			if payer != r.Seat {
-				delta[payer] -= 1
+			// 补杠：其余三家各付 1 分（共 3 分），与客户端本地引擎一致。
+			for i := 0; i < n; i++ {
+				if i == r.Seat {
+					continue
+				}
+				delta[i] -= 1
 				delta[r.Seat] += 1
 			}
 		}

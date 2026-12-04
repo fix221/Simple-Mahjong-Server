@@ -13,12 +13,14 @@ import (
 	"time"
 
 	"mahjong/internal/auth"
+	"mahjong/internal/game/rules"
 	"mahjong/internal/game/sichuan"
 	"mahjong/internal/game/tuidaohu"
 	"mahjong/internal/game/universal"
 
 	"github.com/gorilla/websocket"
 )
+
 var upgrader = websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
 
 type Msg struct {
@@ -33,6 +35,8 @@ type Player struct {
 	UserID   int64           `json:"user_id,omitempty"`
 	Gold     int             `json:"gold"`
 	Online   bool            `json:"online"`
+	IsBot    bool            `json:"is_bot,omitempty"`
+	BotLevel int             `json:"bot_level,omitempty"` // 0 easy 1 normal 2 hard
 	Conn     *websocket.Conn `json:"-"`
 }
 
@@ -47,33 +51,40 @@ type Room struct {
 }
 
 type State struct {
-	Rule      string
-	Wall      []universal.Tile
-	Hands     [][]universal.Tile
-	Discards  [][]universal.Tile
-	Melds     [][]universal.Meld
-	Current   int
-	Phase     string // exchange | dingque | discard | wait_action
-	LastFrom  int
-	LastTile  universal.Tile
-	Won       []bool
-	Passed    []bool
-	NeedAct   []bool
-	Exchange  [][]universal.Tile
-	Exchanged []bool
-	Que       []int
-	QueDone   []bool
+	Rule           string
+	Wall           []universal.Tile
+	Hands          [][]universal.Tile
+	Discards       [][]universal.Tile
+	Melds          [][]universal.Meld
+	Current        int
+	Phase          string // exchange | dingque | discard | wait_action
+	LastFrom       int
+	LastTile       universal.Tile
+	Won            []bool
+	Passed         []bool
+	NeedAct        []bool
+	Exchange       [][]universal.Tile
+	Exchanged      []bool
+	Que            []int
+	QueDone        []bool
 	PendingJiaKong bool
-	Dealer       int
-	SealedN      int
-	SealedSnap   []universal.Tile
-	KongRecords  []tuidaohu.KongRecord
-	LastKongKind string
-	LastKongFrom int
-	WinKind      string
-	WinSeat      int
-	IsHuang      bool
-	BaseScore    int
+	Dealer         int
+	SealedN        int
+	SealedSnap     []universal.Tile
+	KongRecords    []tuidaohu.KongRecord
+	LastKongKind   string
+	LastKongFrom   int
+	WinKind        string
+	WinSeat        int
+	IsHuang        bool
+	BaseScore      int
+	// 结算 / 规则扩展
+	WinFan          int
+	WinNames        []string
+	SichuanDelta    []int
+	ChickenFlip     universal.Tile
+	ChickenCounts   []int
+	LastDrawWasKong bool
 }
 
 type Hub struct {
@@ -81,8 +92,11 @@ type Hub struct {
 	rooms    map[string]*Room
 	sessions map[string]*Player
 }
+
 var hub = &Hub{rooms: map[string]*Room{}, sessions: map[string]*Player{}}
+
 const defaultGold = 10000
+
 var userStore *auth.Store
 
 func persistGold(p *Player) {
@@ -112,6 +126,7 @@ func main() {
 	userStore = st
 	defer userStore.Close()
 	log.Printf("sqlite: %s", dbPath)
+	startBotLoop()
 	http.HandleFunc("/ws", onWS)
 	http.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.Write([]byte(`{"ok":true}`))
@@ -223,6 +238,10 @@ func handle(p *Player, m Msg) {
 		})
 	case "create_room":
 		createRoom(p, m.Data)
+	case "add_bot":
+		addBot(p, m.Data)
+	case "remove_bot":
+		removeBot(p, m.Data)
 	case "join_room":
 		joinRoom(p, m.Data)
 	case "leave_room":
@@ -247,6 +266,7 @@ func handle(p *Player, m Msg) {
 		doRobKong(p, m.Data)
 	}
 }
+
 // tryResume 用旧 player_id 恢复离线座位，成功返回房间内玩家指针
 
 func tryResume(temp *Player, c *websocket.Conn, raw json.RawMessage) *Player {
@@ -415,22 +435,23 @@ func pushResumeState(p *Player, r *Room, seat int) {
 		canK := universal.CanMingKong(st.Hands[seat], tile)
 		canW := false
 		cand := append(append([]universal.Tile{}, st.Hands[seat]...), tile)
+		ctx := rules.WinContext{SelfDraw: false, RobKong: st.PendingJiaKong, LastTile: wallAvail(st) == 0, Que: -1}
 		if st.Rule == "sichuan" {
-			if st.Que[seat] >= 0 {
-				canW = sichuan.CanWin(cand, st.Melds[seat], universal.Suit(st.Que[seat]))
-			}
+			ctx.Que = st.Que[seat]
 			if st.Que[seat] >= 0 && int(tile.Suit) == st.Que[seat] {
 				canP = false
 				canK = false
 			}
-		} else {
-			// 推倒胡不可点炮
-			canW = false
+		}
+		// 推倒胡只能自摸/抢杠；贵阳、广东可以点炮。
+		if st.Rule != "tuidaohu" || st.PendingJiaKong {
+			_, canW = rules.Evaluate(st.Rule, cand, st.Melds[seat], ctx)
 		}
 		if canP || canK || canW {
 			reply(p.Conn, "action_prompt", map[string]any{
 				"tile": tile, "from": st.LastFrom,
 				"can_pung": canP, "can_kong": canK, "can_win": canW, "self": false,
+				"rob_kong": st.PendingJiaKong,
 			})
 		}
 	}
@@ -438,19 +459,111 @@ func pushResumeState(p *Player, r *Room, seat int) {
 
 func createRoom(p *Player, raw json.RawMessage) {
 	var d struct {
-		Rule string `json:"rule"`
+		Rule     string `json:"rule"`
+		Bots     int    `json:"bots"`
+		BotLevel int    `json:"bot_level"`
 	}
 	json.Unmarshal(raw, &d)
-	if d.Rule != "sichuan" {
+	switch d.Rule {
+	case "sichuan", "guiyang", "guangdong":
+	default:
 		d.Rule = "tuidaohu"
+	}
+	if d.Bots < 0 {
+		d.Bots = 0
+	}
+	if d.Bots > 3 {
+		d.Bots = 3
+	}
+	if d.BotLevel < 0 || d.BotLevel > 2 {
+		d.BotLevel = 1
 	}
 	leaveRoom(p)
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
 	r := &Room{ID: id4(), Rule: d.Rule, Owner: p.ID, Players: []*Player{p}}
+	for i := 0; i < d.Bots; i++ {
+		addBotToRoomLocked(r, d.BotLevel)
+	}
 	hub.rooms[r.ID] = r
 	hub.sessions[p.ID] = p
 	reply(p.Conn, "room", roomView(r))
+}
+
+// addBotToRoomLocked appends one bot to a waiting room. Caller must hold hub.mu.
+func addBotToRoomLocked(r *Room, level int) *Player {
+	if r == nil || r.InGame || len(r.Players) >= 4 {
+		return nil
+	}
+	if level < 0 || level > 2 {
+		level = 1
+	}
+	used := map[string]bool{}
+	for _, x := range r.Players {
+		if x != nil && x.IsBot {
+			used[x.Name] = true
+		}
+	}
+	botN := 1
+	for used[fmt.Sprintf("机器人%d", botN)] {
+		botN++
+	}
+	b := &Player{
+		ID:       "BOT-" + id6(),
+		Name:     fmt.Sprintf("机器人%d", botN),
+		Gold:     defaultGold,
+		Online:   true,
+		IsBot:    true,
+		BotLevel: level,
+	}
+	r.Players = append(r.Players, b)
+	return b
+}
+
+func addBot(p *Player, raw json.RawMessage) {
+	var d struct {
+		Level int `json:"level"`
+	}
+	json.Unmarshal(raw, &d)
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	r := findRoom(p)
+	if r == nil || r.Owner != p.ID || r.InGame || len(r.Players) >= 4 {
+		return
+	}
+	if addBotToRoomLocked(r, d.Level) == nil {
+		return
+	}
+	broadcast(r, "room", roomView(r))
+	broadcast(r, "tips", map[string]any{"msg": "已加入机器人"})
+}
+
+func removeBot(p *Player, raw json.RawMessage) {
+	var d struct {
+		ID string `json:"id"`
+	}
+	json.Unmarshal(raw, &d)
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	r := findRoom(p)
+	if r == nil || r.Owner != p.ID || r.InGame {
+		return
+	}
+	idx := -1
+	for i := len(r.Players) - 1; i >= 0; i-- {
+		x := r.Players[i]
+		if x != nil && x.IsBot && (d.ID == "" || x.ID == d.ID) {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	name := r.Players[idx].Name
+	r.Players = append(r.Players[:idx], r.Players[idx+1:]...)
+	broadcast(r, "room", roomView(r))
+	broadcast(r, "tips", map[string]any{"msg": name + " 已离开房间"})
 }
 
 func joinRoom(p *Player, raw json.RawMessage) {
@@ -524,12 +637,15 @@ func removeFromRoomsLocked(p *Player, reason string, closing *websocket.Conn) {
 			}
 			// 主动离开：移除
 			r.Players = append(r.Players[:i], r.Players[i+1:]...)
-			if len(r.Players) == 0 {
+			if len(r.Players) == 0 || !roomHasHuman(r) {
 				delete(hub.rooms, id)
 				return
 			}
 			if r.Owner == p.ID {
-				r.Owner = r.Players[0].ID
+				r.Owner = firstHumanID(r)
+				if r.Owner == "" {
+					r.Owner = r.Players[0].ID
+				}
 			}
 			broadcast(r, "player_left", map[string]any{
 				"player_id": p.ID,
@@ -552,6 +668,7 @@ func leaveRoom(p *Player) {
 	defer hub.mu.Unlock()
 	removeFromRoomsLocked(p, "leave", p.Conn)
 }
+
 // onLeave closing 为正在关闭的连接；若座位已被新连接接管则不处理
 
 func onLeave(p *Player, closing *websocket.Conn) {
@@ -611,7 +728,8 @@ func startGame(p *Player) {
 	}
 	n := len(r.Players)
 	var deck []universal.Tile
-	if r.Rule == "sichuan" {
+	if r.Rule == "sichuan" || r.Rule == "guiyang" {
+		// 108 张：万筒条，无字牌。
 		deck = sichuan.Deck()
 	} else {
 		deck = universal.FullDeck()
@@ -622,6 +740,7 @@ func startGame(p *Player) {
 		Melds: make([][]universal.Meld, n), Won: make([]bool, n),
 		Exchange: make([][]universal.Tile, n), Exchanged: make([]bool, n),
 		Que: make([]int, n), QueDone: make([]bool, n),
+		SichuanDelta: make([]int, n),
 	}
 	for i := 0; i < n; i++ {
 		st.Que[i] = -1
@@ -636,10 +755,14 @@ func startGame(p *Player) {
 		r.Dealer = 0
 	}
 	st.Dealer = r.Dealer
+	st.Current = st.Dealer
 	st.BaseScore = 1
 	st.WinSeat = -1
 	st.LastKongFrom = -1
-	if r.Rule != "sichuan" {
+	st.WinFan = 1
+	st.LastDrawWasKong = false
+	if r.Rule == "tuidaohu" {
+		// 推倒胡保留 6 张封牌（买马规则不变，封牌不参与结算）。
 		st.SealedN = 6
 		if len(st.Wall) >= 6 {
 			st.SealedSnap = append([]universal.Tile{}, st.Wall[len(st.Wall)-6:]...)
@@ -654,12 +777,12 @@ func startGame(p *Player) {
 		st.Phase = "exchange"
 		for i, pl := range r.Players {
 			reply(pl.Conn, "game_start", map[string]any{
-				"seat": i, "rule": r.Rule, "hand": st.Hands[i], "exchange": true, "players": names(r),
+				"seat": i, "rule": r.Rule, "hand": st.Hands[i], "exchange": true,
+				"players": names(r), "dealer": st.Dealer,
 			})
 		}
 		return
 	}
-	st.Current = st.Dealer
 	st.Phase = "discard"
 	_ = drawOne(st, st.Dealer)
 	for i, pl := range r.Players {
@@ -668,6 +791,8 @@ func startGame(p *Player) {
 			"dealer": st.Dealer, "sealed": st.SealedN,
 		})
 	}
+	// 庄家开局多摸一张，非庄家客户端靠 seat_draw 同步手牌数。
+	broadcast(r, "seat_draw", map[string]any{"seat": st.Dealer})
 	broadcast(r, "turn", map[string]any{"current": st.Current, "phase": st.Phase, "wall": wallAvail(st)})
 	sendSelfOptions(r, st.Dealer)
 }
@@ -776,17 +901,24 @@ func doDingQue(p *Player, raw json.RawMessage) {
 	}
 	// 全部定缺完毕，庄家摸牌开始
 	st.Phase = "discard"
-	st.Current = 0
-	_ = drawOne(st, 0)
+	st.Current = st.Dealer
+	_ = drawOne(st, st.Dealer)
 	ques := make([]int, len(r.Players))
 	copy(ques, st.Que)
 	for i, pl := range r.Players {
-		reply(pl.Conn, "game_ready", map[string]any{
+		data := map[string]any{
 			"hand": st.Hands[i], "que": st.Que[i], "all_que": ques,
-			"draw": st.Hands[i][len(st.Hands[i])-1],
-		})
+			"dealer": st.Dealer,
+		}
+		// 只有庄家真的摸了一张；非庄家不能把最后一张当摸牌高亮。
+		if i == st.Dealer {
+			data["draw"] = st.Hands[i][len(st.Hands[i])-1]
+		}
+		reply(pl.Conn, "game_ready", data)
 	}
+	broadcast(r, "seat_draw", map[string]any{"seat": st.Dealer})
 	broadcast(r, "turn", map[string]any{"current": st.Current, "phase": st.Phase, "wall": wallAvail(st)})
+	sendSelfOptions(r, st.Dealer)
 }
 
 func doDiscard(p *Player, raw json.RawMessage) {
@@ -850,6 +982,7 @@ func doDiscard(p *Player, raw json.RawMessage) {
 	st.LastTile = tile
 	st.LastKongKind = ""
 	st.LastKongFrom = -1
+	st.LastDrawWasKong = false
 	st.Phase = "wait_action"
 	st.Passed = make([]bool, len(r.Players))
 	st.NeedAct = make([]bool, len(r.Players))
@@ -858,21 +991,27 @@ func doDiscard(p *Player, raw json.RawMessage) {
 	reply(p.Conn, "hand", map[string]any{"hand": st.Hands[seat], "melds": st.Melds[seat]})
 	need := false
 	for i := 0; i < len(r.Players); i++ {
-		if i == seat {
+		if i == seat || st.Won[i] {
 			continue
 		}
 		cand := append(append([]universal.Tile{}, st.Hands[i]...), tile)
 		canP := universal.CanPung(st.Hands[i], tile)
-		// 推倒胡只允许自摸；四川可点炮且必须已定缺、手牌无定缺花色
-		canW := false
-		if st.Rule == "sichuan" && st.Que[i] >= 0 {
-			canW = sichuan.CanWin(cand, st.Melds[i], universal.Suit(st.Que[i]))
-		}
 		canK := universal.CanMingKong(st.Hands[i], tile)
-		// 四川：不能碰/杠定缺花色
-		if st.Rule == "sichuan" && st.Que[i] >= 0 && int(tile.Suit) == st.Que[i] {
-			canP = false
-			canK = false
+		canW := false
+		ctx := rules.WinContext{SelfDraw: false, LastTile: wallAvail(st) == 0, Que: -1}
+		if st.Rule == "sichuan" {
+			if st.Que[i] >= 0 {
+				ctx.Que = st.Que[i]
+				_, canW = rules.Evaluate(st.Rule, cand, st.Melds[i], ctx)
+			}
+			// 四川：不能碰/杠定缺花色
+			if st.Que[i] >= 0 && int(tile.Suit) == st.Que[i] {
+				canP = false
+				canK = false
+			}
+		} else if st.Rule != "tuidaohu" {
+			// 贵阳/广东可以点炮；推倒胡只能自摸/抢杠。
+			_, canW = rules.Evaluate(st.Rule, cand, st.Melds[i], ctx)
 		}
 		if canP || canK || canW {
 			need = true
@@ -955,33 +1094,33 @@ func doAction(p *Player, raw json.RawMessage) {
 		})
 		afterKongDraw(r, seat)
 	case "win":
-		// tuidaohu: only rob jia-kong; no normal ron. sichuan: ron ok
-		if st.Rule != "sichuan" && !st.PendingJiaKong {
+		// 推倒胡只允许抢杠；贵阳/广东/四川允许点炮。
+		if st.Rule == "tuidaohu" && !st.PendingJiaKong {
 			reply(p.Conn, "error", map[string]string{"msg": "tuidaohu: self-draw or rob-kong only"})
 			return
 		}
 		cand := append(append([]universal.Tile{}, st.Hands[seat]...), st.LastTile)
+		ctx := rules.WinContext{SelfDraw: false, RobKong: st.PendingJiaKong, LastTile: wallAvail(st) == 0, Que: -1}
 		if st.Rule == "sichuan" {
 			if st.Que[seat] < 0 {
 				reply(p.Conn, "error", map[string]string{"msg": "dingque first"})
 				return
 			}
-			if !sichuan.CanWin(cand, st.Melds[seat], universal.Suit(st.Que[seat])) {
-				reply(p.Conn, "error", map[string]string{"msg": "cannot win"})
-				return
-			}
-		} else {
-			if !tuidaohu.CanWin(cand) {
-				reply(p.Conn, "error", map[string]string{"msg": "cannot win"})
-				return
-			}
+			ctx.Que = st.Que[seat]
 		}
+		fs, ok := rules.Evaluate(st.Rule, cand, st.Melds[seat], ctx)
+		if !ok {
+			reply(p.Conn, "error", map[string]string{"msg": "cannot win"})
+			return
+		}
+		st.WinFan = fs.Fan
+		st.WinNames = fs.Names
 		if st.PendingJiaKong {
-			fs := st.LastFrom
-			if fs >= 0 && fs < len(st.Melds) {
-				for mi, m := range st.Melds[fs] {
+			fsSeat := st.LastFrom
+			if fsSeat >= 0 && fsSeat < len(st.Melds) {
+				for mi, m := range st.Melds[fsSeat] {
 					if (m.Type == universal.MeldJiaKong) && len(m.Tiles) > 0 && m.Tiles[0].ID() == st.LastTile.ID() {
-						st.Melds[fs][mi] = universal.Meld{Type: universal.MeldPung, Tiles: []universal.Tile{st.LastTile, st.LastTile, st.LastTile}}
+						st.Melds[fsSeat][mi] = universal.Meld{Type: universal.MeldPung, Tiles: []universal.Tile{st.LastTile, st.LastTile, st.LastTile}}
 						break
 					}
 				}
@@ -989,7 +1128,7 @@ func doAction(p *Player, raw json.RawMessage) {
 			// jia kong cancelled: drop fee record for this jia if last record matches
 			if n := len(st.KongRecords); n > 0 {
 				last := st.KongRecords[n-1]
-				if last.Kind == "jia" && last.Seat == fs && last.TileID == st.LastTile.ID() {
+				if last.Kind == "jia" && last.Seat == fsSeat && last.TileID == st.LastTile.ID() {
 					st.KongRecords = st.KongRecords[:n-1]
 				}
 			}
@@ -1005,10 +1144,41 @@ func doAction(p *Player, raw json.RawMessage) {
 		broadcast(r, "won", map[string]any{
 			"seat": seat, "from": st.LastFrom, "hand": st.Hands[seat],
 			"continue": cont, "won_seats": wonSeatList(st), "win_kind": st.WinKind,
+			"fan": st.WinFan, "names": st.WinNames,
 		})
 		if st.Rule == "sichuan" {
 			settleSichuanWin(r, seat, st.WinKind, st.LastFrom, st.LastKongKind, st.LastKongFrom)
-			afterSichuanWin(r, st.LastFrom)
+			// 一炮多响：同一张弃牌还有其他家能胡时，继续等待他们操作。
+			others := make([]int, 0)
+			for i := 0; i < len(r.Players); i++ {
+				if i == seat || st.Won[i] || (st.Passed != nil && st.Passed[i]) {
+					continue
+				}
+				if st.Que[i] < 0 {
+					continue
+				}
+				cand2 := append(append([]universal.Tile{}, st.Hands[i]...), st.LastTile)
+				ctx2 := rules.WinContext{SelfDraw: false, RobKong: st.PendingJiaKong, LastTile: wallAvail(st) == 0, Que: st.Que[i]}
+				if _, ok2 := rules.Evaluate(st.Rule, cand2, st.Melds[i], ctx2); ok2 {
+					others = append(others, i)
+				}
+			}
+			if len(others) > 0 {
+				st.Phase = "wait_action"
+				st.NeedAct = make([]bool, len(r.Players))
+				st.Passed = make([]bool, len(r.Players))
+				for _, i := range others {
+					st.NeedAct[i] = true
+					reply(r.Players[i].Conn, "action_prompt", map[string]any{
+						"tile": st.LastTile, "from": st.LastFrom,
+						"can_pung": false, "can_kong": false, "can_win": true,
+						"self": false, "rob_kong": st.PendingJiaKong,
+					})
+				}
+				broadcast(r, "tips", map[string]any{"msg": fmt.Sprintf("一炮多响：还有 %d 家可胡", len(others))})
+				return
+			}
+			afterSichuanWin(r, seat)
 		} else {
 			endGame(r)
 		}
@@ -1041,22 +1211,32 @@ func doSelfWin(p *Player) {
 	if seat < 0 || seat != st.Current || st.Phase != "discard" || st.Won[seat] {
 		return
 	}
+	ctx := rules.WinContext{
+		SelfDraw:   true,
+		GangFlower: st.LastDrawWasKong,
+		LastTile:   wallAvail(st) == 0,
+		Que:        -1,
+	}
 	if st.Rule == "sichuan" {
 		if st.Que[seat] < 0 {
 			reply(p.Conn, "error", map[string]string{"msg": "请先定缺"})
 			return
 		}
-		if !sichuan.CanWin(st.Hands[seat], st.Melds[seat], universal.Suit(st.Que[seat])) {
-			reply(p.Conn, "error", map[string]string{"msg": "未定缺干净或牌型不能胡"})
-			return
+		ctx.Que = st.Que[seat]
+	}
+	fs, ok := rules.Evaluate(st.Rule, st.Hands[seat], st.Melds[seat], ctx)
+	if !ok {
+		if p.Conn != nil {
+			reply(p.Conn, "error", map[string]string{"msg": "牌型不能胡或未达起胡番数"})
 		}
-	} else if !tuidaohu.CanWin(st.Hands[seat]) {
 		return
 	}
+	st.WinFan = fs.Fan
+	st.WinNames = fs.Names
 	st.Won[seat] = true
 	st.WinSeat = seat
-	// self-draw: if after ming-kong draw => ming_flower (full package); else self
-	if st.Rule != "sichuan" && st.LastKongKind == "ming" {
+	// 推倒胡保留「点杠开花」；贵阳/广东/四川按自摸结算。
+	if st.Rule == "tuidaohu" && st.LastKongKind == "ming" {
 		st.WinKind = "ming_flower"
 	} else {
 		st.WinKind = "self"
@@ -1066,6 +1246,7 @@ func doSelfWin(p *Player) {
 		"seat": seat, "from": -1, "hand": st.Hands[seat],
 		"continue": cont, "won_seats": wonSeatList(st),
 		"win_kind": st.WinKind, "kong_kind": st.LastKongKind,
+		"fan": st.WinFan, "names": st.WinNames,
 	})
 	if st.Rule == "sichuan" {
 		settleSichuanWin(r, seat, st.WinKind, -1, st.LastKongKind, st.LastKongFrom)
@@ -1080,6 +1261,10 @@ func nextTurn(r *Room, after int) {
 	n := len(r.Players)
 	for k := 1; k <= n; k++ {
 		i := (after + k) % n
+		// 已胡玩家在血战到底中不再摸牌/出牌。
+		if i < len(st.Won) && st.Won[i] {
+			continue
+		}
 		// 离线座位跳过（等待其重连期间不卡死整桌）
 		if i < len(r.Players) && r.Players[i] != nil && !r.Players[i].Online {
 			continue
@@ -1096,15 +1281,19 @@ func nextTurn(r *Room, after int) {
 		}
 		st.Current = i
 		st.Phase = "discard"
+		st.LastDrawWasKong = false
 		reply(r.Players[i].Conn, "draw", map[string]any{
 			"tile": st.Hands[i][len(st.Hands[i])-1], "hand": st.Hands[i], "melds": st.Melds[i],
 		})
+		// 非本人（尤其是机器人）摸牌只同步手牌数量。
+		broadcast(r, "seat_draw", map[string]any{"seat": i})
 		broadcast(r, "turn", map[string]any{"current": st.Current, "phase": st.Phase, "wall": wallAvail(st)})
 		sendSelfOptions(r, i)
 		return
 	}
 	endGame(r)
 }
+
 // sichuanShouldEnd 血战：未胡人数 <=1，或已有3人胡（4人标准）
 
 func wonSeatList(st *State) []int {
@@ -1130,7 +1319,7 @@ func afterSichuanWin(r *Room, afterSeat int) {
 	st.Passed = make([]bool, n)
 	st.PendingJiaKong = false
 	r.InGame = true
-	if sichuanShouldEnd(st, n) {
+	if wallAvail(st) == 0 || len(wonSeatList(st)) >= n-1 {
 		endGame(r)
 		return
 	}
@@ -1139,6 +1328,7 @@ func afterSichuanWin(r *Room, afterSeat int) {
 	})
 	nextTurn(r, afterSeat)
 }
+
 // sendSelfOptions 轮到自己时：自摸胡 / 暗杠 / 加杠
 // sendSelfOptions 轮到自己时：自摸胡 / 暗杠 / 加杠
 
@@ -1147,18 +1337,24 @@ func sendSelfOptions(r *Room, seat int) {
 	if st == nil || seat < 0 || seat >= len(r.Players) {
 		return
 	}
+	// 已胡玩家（血战到底）不再提示可胡/可杠。
+	if seat < len(st.Won) && st.Won[seat] {
+		return
+	}
 	pl := r.Players[seat]
 	if pl == nil || pl.Conn == nil || !pl.Online {
 		return
 	}
-	canWin := false
-	if st.Rule == "sichuan" {
-		if st.Que[seat] >= 0 {
-			canWin = sichuan.CanWin(st.Hands[seat], st.Melds[seat], universal.Suit(st.Que[seat]))
-		}
-	} else {
-		canWin = tuidaohu.CanWin(st.Hands[seat])
+	ctx := rules.WinContext{
+		SelfDraw:   true,
+		GangFlower: st.LastDrawWasKong,
+		LastTile:   wallAvail(st) == 0,
+		Que:        -1,
 	}
+	if st.Rule == "sichuan" && seat < len(st.Que) {
+		ctx.Que = st.Que[seat]
+	}
+	_, canWin := rules.Evaluate(st.Rule, st.Hands[seat], st.Melds[seat], ctx)
 	an := universal.CanAnKong(st.Hands[seat])
 	jia := universal.CanJiaKong(st.Hands[seat], st.Melds[seat])
 	if st.Rule == "sichuan" && st.Que[seat] >= 0 {
@@ -1210,6 +1406,7 @@ func afterKongDraw(r *Room, seat int) {
 	st.Current = seat
 	st.Phase = "discard"
 	st.PendingJiaKong = false
+	st.LastDrawWasKong = true
 	st.NeedAct = make([]bool, len(r.Players))
 	st.Passed = make([]bool, len(r.Players))
 	// LastKongKind should already be set by caller; keep if set
@@ -1217,9 +1414,11 @@ func afterKongDraw(r *Room, seat int) {
 		"tile": t, "hand": st.Hands[seat], "melds": st.Melds[seat], "kong_draw": true,
 		"kong_kind": st.LastKongKind,
 	})
+	broadcast(r, "seat_draw", map[string]any{"seat": seat})
 	broadcast(r, "turn", map[string]any{"current": seat, "phase": "discard", "wall": wallAvail(st)})
 	sendSelfOptions(r, seat)
 }
+
 // doKong 自己回合暗杠/加杠: {kind:"an"|"jia", tile:{suit,num}}
 // 明杠走 doAction action=kong
 
@@ -1314,12 +1513,14 @@ func doKong(p *Player, raw json.RawMessage) {
 				continue
 			}
 			cand := append(append([]universal.Tile{}, st.Hands[i]...), tile)
-			canW := false
-			if st.Rule == "sichuan" && st.Que[i] >= 0 {
-				canW = sichuan.CanWin(cand, st.Melds[i], universal.Suit(st.Que[i]))
-			} else {
-				canW = tuidaohu.CanWin(cand)
+			ctx := rules.WinContext{SelfDraw: false, RobKong: true, LastTile: wallAvail(st) == 0, Que: -1}
+			if st.Rule == "sichuan" {
+				if st.Que[i] < 0 {
+					continue
+				}
+				ctx.Que = st.Que[i]
 			}
+			_, canW := rules.Evaluate(st.Rule, cand, st.Melds[i], ctx)
 			if canW {
 				need = true
 				st.NeedAct[i] = true
@@ -1337,6 +1538,7 @@ func doKong(p *Player, raw json.RawMessage) {
 		reply(p.Conn, "error", map[string]string{"msg": "未知杠类型"})
 	}
 }
+
 // wallAvail: tiles before sealed zone for normal draws
 
 func wallAvail(st *State) int {
@@ -1349,6 +1551,7 @@ func wallAvail(st *State) int {
 	}
 	return n
 }
+
 // drawOne normal draw from front; never takes sealed
 
 func drawOne(st *State, seat int) bool {
@@ -1359,6 +1562,7 @@ func drawOne(st *State, seat int) bool {
 	st.Wall = st.Wall[1:]
 	return true
 }
+
 // maskAnKongMelds: for public view, an-kong shows only 2 tiles
 
 func maskAnKongMelds(melds []universal.Meld) []universal.Meld {
@@ -1390,6 +1594,9 @@ func doRobKong(p *Player, raw json.RawMessage) {
 
 func endGame(r *Room) {
 	st := r.State
+	if st == nil {
+		return
+	}
 	n := len(r.Players)
 	base := st.BaseScore
 	if base <= 0 {
@@ -1398,85 +1605,48 @@ func endGame(r *Room) {
 	// kong fees always settle (including huang)
 	kongDelta := tuidaohu.ScoreKongFees(n, st.KongRecords)
 	winDelta := make([]int, n)
-	horseTiles := []universal.Tile{}
-	horseFan := 0
-	patternMul := 1
-	totalMul := 0
 	detail := map[string]any{}
-	if !st.IsHuang && st.WinSeat >= 0 && st.WinSeat < n && st.Won[st.WinSeat] {
-		ws := st.WinSeat
-		// horses
-		if st.Rule != "sichuan" {
-			if st.LastKongKind == "an" && (st.WinKind == "self" || st.WinKind == "") {
-				// an-kong flower: sealed snapshot
-				horseTiles = append([]universal.Tile{}, st.SealedSnap...)
-			} else {
-				// front 6 of remaining wall (or less)
-				take := 6
-				if len(st.Wall) < take {
-					take = len(st.Wall)
-				}
-				if take > 0 {
-					horseTiles = append([]universal.Tile{}, st.Wall[:take]...)
-				}
-			}
-			horseFan = tuidaohu.CountValidHorses(horseTiles)
-			patternMul = tuidaohu.PatternMultiplier(st.Hands[ws], st.Melds[ws])
-			totalMul = tuidaohu.TotalMultiplier(horseFan, patternMul)
-			pay := base * totalMul
-			switch st.WinKind {
-			case "ming_flower", "rob_jia":
-				// full package x3 by responsible seat
-				payer := -1
-				if st.WinKind == "ming_flower" {
-					payer = st.LastKongFrom
-				} else {
-					payer = st.LastFrom
-				}
-				if payer >= 0 && payer < n && payer != ws {
-					winDelta[payer] -= pay * 3
-					winDelta[ws] += pay * 3
-				} else {
-					// fallback share
-					for i := 0; i < n; i++ {
-						if i == ws {
-							continue
-						}
-						winDelta[i] -= pay
-						winDelta[ws] += pay
-					}
-				}
-			default:
-				// normal self-draw: each of others pays base*mul
-				for i := 0; i < n; i++ {
-					if i == ws {
-						continue
-					}
-					winDelta[i] -= pay
-					winDelta[ws] += pay
-				}
+	wonSeats := wonSeatList(st)
+
+	switch {
+	case st.Rule == "sichuan":
+		// 血战到底：每次胡牌的分都累计在 st.SichuanDelta，流局也要照算。
+		if len(st.SichuanDelta) == n {
+			for i := 0; i < n; i++ {
+				winDelta[i] += st.SichuanDelta[i]
 			}
 		}
 		detail = map[string]any{
-			"win_seat":     ws,
-			"win_kind":     st.WinKind,
-			"horse_tiles":  horseTiles,
-			"horse_fan":    horseFan,
-			"pattern_mul":  patternMul,
-			"total_mul":    totalMul,
-			"base":         base,
-			"last_kong":    st.LastKongKind,
+			"win_seat":  st.WinSeat,
+			"win_kind":  st.WinKind,
+			"last_from": st.LastFrom,
+			"base":      base,
+			"fan":       st.WinFan,
+			"names":     st.WinNames,
+			"pay":       rules.Pay(st.WinFan) * base,
 		}
+	case len(wonSeats) > 0 && st.WinSeat >= 0 && st.WinSeat < n && st.Won[st.WinSeat]:
+		switch st.Rule {
+		case "guiyang":
+			settleGuiyang(st, n, winDelta, detail, base)
+		case "guangdong":
+			settleGuangdong(st, n, winDelta, detail, base)
+		default:
+			settleTuidaohu(st, n, winDelta, detail, base)
+		}
+	default:
+		detail = map[string]any{"huang": true}
 	}
+
 	type row struct {
-		Name      string      `json:"name"`
-		Seat      int         `json:"seat"`
-		Won       bool        `json:"won"`
+		Name      string           `json:"name"`
+		Seat      int              `json:"seat"`
+		Won       bool             `json:"won"`
 		Hand      []universal.Tile `json:"hand"`
-		KongDelta int         `json:"kong_delta"`
-		WinDelta  int         `json:"win_delta"`
-		Delta     int         `json:"delta"`
-		Gold      int         `json:"gold"`
+		KongDelta int              `json:"kong_delta"`
+		WinDelta  int              `json:"win_delta"`
+		Delta     int              `json:"delta"`
+		Gold      int              `json:"gold"`
 	}
 	var res []row
 	for i, pl := range r.Players {
@@ -1488,37 +1658,62 @@ func endGame(r *Room) {
 			KongDelta: kongDelta[i], WinDelta: winDelta[i], Delta: d, Gold: pl.Gold,
 		})
 	}
-	broadcast(r, "game_over", map[string]any{
-		"result": res,
-		"huang":  st.IsHuang,
-		"dealer": st.Dealer,
-		"detail": detail,
-		"kongs":  st.KongRecords,
-	})
-	if st.IsHuang {
-		r.Dealer = st.Dealer
-	} else if st.WinSeat >= 0 {
-		r.Dealer = (st.Dealer + 1) % n
+	nextDealer := st.Dealer
+	if len(wonSeats) > 0 {
+		nextDealer = (st.Dealer + 1) % n
 	}
+	broadcast(r, "game_over", map[string]any{
+		"result":      res,
+		"huang":       st.IsHuang,
+		"dealer":      st.Dealer,
+		"next_dealer": nextDealer,
+		"detail":      detail,
+		"kongs":       st.KongRecords,
+	})
+	r.Dealer = nextDealer
 	r.InGame = false
 	r.State = nil
 	broadcast(r, "room", roomView(r))
 }
 
-func settleSichuanWin(r *Room, ws int, kind string, from int, kongKind string, kongFrom int) map[string]any {
-	st := r.State
-	n := len(r.Players)
-	base := st.BaseScore
-	if base <= 0 {
-		base = 1
+// settleTuidaohu keeps the original buy-horse / pattern-multiplier rules.
+func settleTuidaohu(st *State, n int, winDelta []int, detail map[string]any, base int) {
+	ws := st.WinSeat
+	horseTiles := []universal.Tile{}
+	horseFan := 0
+	patternMul := 1
+	totalMul := 0
+	if st.LastKongKind == "an" && (st.WinKind == "self" || st.WinKind == "") {
+		// an-kong flower: sealed snapshot
+		horseTiles = append([]universal.Tile{}, st.SealedSnap...)
+	} else {
+		// front 6 of remaining wall (or less)
+		take := 6
+		if len(st.Wall) < take {
+			take = len(st.Wall)
+		}
+		if take > 0 {
+			horseTiles = append([]universal.Tile{}, st.Wall[:take]...)
+		}
 	}
-	winDelta := make([]int, n)
-	fan := 1
-	if ws >= 0 && ws < n && st.Won[ws] {
-		fan = tuidaohu.SichuanFan(st.Hands[ws], st.Melds[ws])
-		pay := tuidaohu.ClampPay张(base * fan)
-		switch kind {
-		case "self":
+	horseFan = tuidaohu.CountValidHorses(horseTiles)
+	patternMul = tuidaohu.PatternMultiplier(st.Hands[ws], st.Melds[ws])
+	totalMul = tuidaohu.TotalMultiplier(horseFan, patternMul)
+	pay := base * totalMul
+	switch st.WinKind {
+	case "ming_flower", "rob_jia":
+		// full package x3 by responsible seat
+		payer := -1
+		if st.WinKind == "ming_flower" {
+			payer = st.LastKongFrom
+		} else {
+			payer = st.LastFrom
+		}
+		if payer >= 0 && payer < n && payer != ws {
+			winDelta[payer] -= pay * 3
+			winDelta[ws] += pay * 3
+		} else {
+			// fallback share
 			for i := 0; i < n; i++ {
 				if i == ws {
 					continue
@@ -1526,24 +1721,176 @@ func settleSichuanWin(r *Room, ws int, kind string, from int, kongKind string, k
 				winDelta[i] -= pay
 				winDelta[ws] += pay
 			}
-		case "ron", "rob_jia":
-			if from >= 0 && from < n && from != ws {
-				winDelta[from] -= pay
-				winDelta[ws] += pay
+		}
+	default:
+		// normal self-draw: each of others pays base*mul
+		for i := 0; i < n; i++ {
+			if i == ws {
+				continue
 			}
+			winDelta[i] -= pay
+			winDelta[ws] += pay
 		}
 	}
-		detail := map[string]any{
-			"win_seat": ws,
-			"win_kind": kind,
-			"last_from": from,
-			"last_kong": kongKind,
-			"last_kong_from": kongFrom,
-			"base": base,
-			"fan": fan,
-			"pay": tuidaohu.ClampPay张(base * fan),
+	detail["win_seat"] = ws
+	detail["win_kind"] = st.WinKind
+	detail["horse_tiles"] = horseTiles
+	detail["horse_fan"] = horseFan
+	detail["pattern_mul"] = patternMul
+	detail["total_mul"] = totalMul
+	detail["base"] = base
+	detail["last_kong"] = st.LastKongKind
+}
+
+// settleGuiyang pays fan and then settles the flipped chicken (捉鸡).
+func settleGuiyang(st *State, n int, winDelta []int, detail map[string]any, base int) {
+	ws := st.WinSeat
+	fan := st.WinFan
+	if fan <= 0 {
+		fan = 1
+	}
+	selfDraw := st.WinKind == "self" || st.WinKind == "ming_flower"
+	if selfDraw {
+		for i := 0; i < n; i++ {
+			if i == ws {
+				continue
+			}
+			winDelta[i] -= fan * base
+			winDelta[ws] += fan * base
 		}
-	return map[string]any{"winDelta": winDelta, "detail": detail}
+	} else if st.LastFrom >= 0 && st.LastFrom < n && st.LastFrom != ws {
+		winDelta[st.LastFrom] -= fan * base
+		winDelta[ws] += fan * base
+	}
+
+	// 捉鸡：翻一张牌，幺鸡与翻出牌皆为鸡。
+	chickenIDs := map[int]bool{21: true}
+	hasFlip := false
+	if len(st.Wall) > 0 {
+		st.ChickenFlip = st.Wall[len(st.Wall)-1]
+		st.Wall = st.Wall[:len(st.Wall)-1]
+		hasFlip = true
+		chickenIDs[st.ChickenFlip.ID()] = true
+	}
+	counts := make([]int, n)
+	for i := 0; i < n; i++ {
+		c := 0
+		for id := range chickenIDs {
+			c += universal.CountID(st.Hands[i], id)
+			for _, m := range st.Melds[i] {
+				for _, t := range m.Tiles {
+					if t.ID() == id {
+						c++
+					}
+				}
+			}
+		}
+		if hasFlip && st.ChickenFlip.ID() == 21 {
+			c *= 2
+		}
+		counts[i] = c
+	}
+	for i := 0; i < n; i++ {
+		winDelta[i] += counts[i] * (n - 1)
+		for j := 0; j < n; j++ {
+			if i == j {
+				continue
+			}
+			winDelta[i] -= counts[j]
+		}
+	}
+	st.ChickenCounts = counts
+	detail["win_seat"] = ws
+	detail["win_kind"] = st.WinKind
+	detail["fan"] = fan
+	detail["names"] = st.WinNames
+	detail["pattern_mul"] = 1
+	detail["base"] = base
+	if hasFlip {
+		detail["chicken_tile"] = st.ChickenFlip
+	}
+	detail["chickens"] = counts
+}
+
+// settleGuangdong pays fan; self-draw is paid by every other seat, ron by one.
+func settleGuangdong(st *State, n int, winDelta []int, detail map[string]any, base int) {
+	ws := st.WinSeat
+	fan := st.WinFan
+	if fan <= 0 {
+		fan = 1
+	}
+	payer := -1
+	selfDraw := st.WinKind == "self" || st.WinKind == "ming_flower"
+	if selfDraw {
+		for i := 0; i < n; i++ {
+			if i == ws {
+				continue
+			}
+			winDelta[i] -= fan * base
+			winDelta[ws] += fan * base
+		}
+	} else if st.LastFrom >= 0 && st.LastFrom < n && st.LastFrom != ws {
+		payer = st.LastFrom
+		winDelta[payer] -= fan * base
+		winDelta[ws] += fan * base
+	}
+	detail["win_seat"] = ws
+	detail["win_kind"] = st.WinKind
+	detail["fan"] = fan
+	detail["names"] = st.WinNames
+	detail["pattern_mul"] = 1
+	detail["base"] = base
+	detail["payer"] = payer
+}
+
+func settleSichuanWin(r *Room, ws int, kind string, from int, kongKind string, kongFrom int) {
+	st := r.State
+	if st == nil {
+		return
+	}
+	n := len(r.Players)
+	if len(st.SichuanDelta) != n {
+		st.SichuanDelta = make([]int, n)
+	}
+	if ws < 0 || ws >= n || !st.Won[ws] {
+		return
+	}
+	base := st.BaseScore
+	if base <= 0 {
+		base = 1
+	}
+	ctx := rules.WinContext{
+		SelfDraw:   kind == "self",
+		GangFlower: st.LastDrawWasKong,
+		RobKong:    kind == "rob_jia",
+		LastTile:   wallAvail(st) == 0,
+		Que:        -1,
+	}
+	if st.Que[ws] >= 0 {
+		ctx.Que = st.Que[ws]
+	}
+	fs, ok := rules.Evaluate("sichuan", st.Hands[ws], st.Melds[ws], ctx)
+	if !ok {
+		return
+	}
+	st.WinFan = fs.Fan
+	st.WinNames = fs.Names
+	pay := rules.Pay(fs.Fan) * base
+	switch kind {
+	case "self":
+		for i := 0; i < n; i++ {
+			if i == ws {
+				continue
+			}
+			st.SichuanDelta[i] -= pay
+			st.SichuanDelta[ws] += pay
+		}
+	case "ron", "rob_jia":
+		if from >= 0 && from < n && from != ws {
+			st.SichuanDelta[from] -= pay
+			st.SichuanDelta[ws] += pay
+		}
+	}
 }
 
 func doRegister(p *Player, raw json.RawMessage) {
@@ -1658,7 +2005,10 @@ func names(r *Room) []string {
 func roomView(r *Room) map[string]any {
 	ps := make([]map[string]any, 0, len(r.Players))
 	for _, p := range r.Players {
-		ps = append(ps, map[string]any{"id": p.ID, "name": p.Name, "online": p.Online, "gold": p.Gold})
+		ps = append(ps, map[string]any{
+			"id": p.ID, "name": p.Name, "online": p.Online, "gold": p.Gold,
+			"is_bot": p.IsBot, "bot_level": p.BotLevel,
+		})
 	}
 	return map[string]any{"id": r.ID, "rule": r.Rule, "owner": r.Owner, "in_game": r.InGame, "players": ps}
 }

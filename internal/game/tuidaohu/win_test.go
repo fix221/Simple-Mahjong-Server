@@ -67,12 +67,25 @@ func TestHorse(t *testing.T) {
 }
 
 func TestKongFees(t *testing.T) {
-	d := ScoreKongFees(4, []KongRecord{{Seat: 0, Kind: "an", From: -1}})
+	// 2 人房间：暗杠由对方付 2，补杠由对方付 1。
+	d := ScoreKongFees(2, []KongRecord{{Seat: 0, Kind: "an", From: -1}})
+	if d[0] != 2 || d[1] != -2 {
+		t.Fatalf("2人暗杠 %v", d)
+	}
+	d = ScoreKongFees(2, []KongRecord{{Seat: 1, Kind: "jia", From: -1}})
+	if d[1] != 1 || d[0] != -1 {
+		t.Fatalf("2人补杠 %v", d)
+	}
+	d = ScoreKongFees(4, []KongRecord{{Seat: 0, Kind: "an", From: -1}})
 	if d[0] != 6 || d[1] != -2 {
 		t.Fatalf("%v", d)
 	}
 	d = ScoreKongFees(4, []KongRecord{{Seat: 0, Kind: "ming", From: 1}})
 	if d[0] != 3 || d[1] != -3 {
 		t.Fatalf("%v", d)
+	}
+	d = ScoreKongFees(4, []KongRecord{{Seat: 0, Kind: "jia", From: -1}})
+	if d[0] != 3 || d[1] != -1 || d[2] != -1 || d[3] != -1 {
+		t.Fatalf("补杠应由其余三家各付 1 分: %v", d)
 	}
 }
